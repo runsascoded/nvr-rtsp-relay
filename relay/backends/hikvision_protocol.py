@@ -19,7 +19,9 @@ _LOGIN = 0x00010000
 _LOGIN_VERSION = 0x05013D4B
 _PREVIEW = 0x00030000
 _STOP_PREVIEW = 0x00030006
-_LOGOUT = 0x00010200
+_LOGOUT = 0x00010100
+_HEARTBEAT = 0x00010200
+HEARTBEAT_SECONDS = 120
 _DOWNLOAD_BY_TIME = 0x00030102
 _DOWNLOAD_START = 0x00030103
 _DOWNLOAD_KEEPALIVE = 0x00030109
@@ -32,6 +34,9 @@ _FIND_SEARCHING = 0x19
 _FIND_END = 0x1A
 _FIND_RECORDS = 0x1B
 _FIND_RECORD_SIZE = 80
+_FIND_LOGS = 0x00111000
+_LOG_ANY = 0xFFFF
+_LOG_HEADER = struct.Struct('>4I16s16s4s20s6I')
 _EPOCH = datetime(1970, 1, 1)
 
 
@@ -42,6 +47,27 @@ class Recording:
     start: datetime
     end: datetime
     size: int
+
+
+@dataclass(frozen=True)
+class LogEntry:
+    """One recorder log entry, as HCNetSDK's NET_DVR_LOG_V30 reports it. `time` is the recorder's local wall clock.
+
+    `major` is 1 alarm, 2 exception, 3 operation or 4 information; `minor` codes are per major type.
+    `remote` is the client's IPv4 address, `0.0.0.0` when there is none.
+    """
+    time: datetime
+    major: int
+    minor: int
+    panel_user: str
+    net_user: str
+    remote: str
+    param: int
+    channel: int
+    disk: int
+    alarm_in: int
+    alarm_out: int
+    info: str
 
 
 class HikvisionProtocolError(RuntimeError):
@@ -107,7 +133,7 @@ def _command_checksum(user_id: int, nonce: int, command: int, client_id: bytes,
     return ((a ^ b ^ c ^ d) + clock) & _UINT32_MASK
 
 
-@dataclass(frozen=True)
+@dataclass
 class DeviceSession:
     channels: tuple[int, ...]
     _user_id: int = field(repr=False)
@@ -177,18 +203,7 @@ class DeviceSession:
         local clock, not UTC.
         """
         conn.sendall(self._command(_FIND_FILES, _find_request(channel, start, end)))
-        reply = _read_reply(conn)
-        if reply[8:12] != b'\x00\x00\x00\x01':
-            raise HikvisionProtocolError(f"recording search rejected with status {int.from_bytes(reply[8:12], 'big')}")
-        while True:
-            size, kind = struct.unpack('>II', read_exact(conn, 8))
-            if size < 8:
-                raise HikvisionProtocolError(f"invalid Hikvision search frame size {size}")
-            body = read_exact(conn, size - 8)
-            if kind == _FIND_END:
-                return
-            if kind != _FIND_RECORDS:
-                continue
+        for body in _search_results(conn, "recording search"):
             count, = struct.unpack_from('>I', body)
             for i in range(count):
                 record = body[4 + i * _FIND_RECORD_SIZE:4 + (i + 1) * _FIND_RECORD_SIZE]
@@ -196,11 +211,69 @@ class DeviceSession:
                 yield Recording(record[:32].rstrip(b'\0').decode('ascii'), _EPOCH + timedelta(seconds=first),
                                 _EPOCH + timedelta(seconds=last), length)
 
+    def logs(self, conn: socket.socket, start: datetime, end: datetime, major: int | None = None) -> Iterator[LogEntry]:
+        """Yield log entries between start and end (recorder local time), optionally of one major type.
+
+        Replies are framed like `find`, with one entry per 0x1B frame: a 96-byte header (count 1, time, major, minor,
+        panel user, network user, IPv4 address, 20 reserved bytes, parameter type, channel, disk, alarm input,
+        alarm output, info length), then the info text. The recorder returns at most a fixed number of entries per
+        search (2,000 on the units seen), in storage order: older stretches of its log can follow newer ones, so a
+        capped result can't be paged by time. Callers wanting a full window should split it until each part comes
+        back under the cap.
+        """
+        conn.sendall(self._command(_FIND_LOGS, _log_request(start, end, major)))
+        for body in _search_results(conn, "log search"):
+            yield _log_entry(body)
+
+    def heartbeat(self, conn: socket.socket) -> None:
+        """Keep the session alive, and adopt the nonce the reply carries for later commands.
+
+        HCNetSDK sends this every HEARTBEAT_SECONDS on its own connection. Other commands don't count: without
+        heartbeats a session expires within about 5 minutes, however busy (status 30). The recorder accepts the
+        current nonce and, until the next heartbeat, the previous one; a command signed with an older nonce is rejected
+        with status 151. Commands on other threads may keep using the previous nonce meanwhile.
+        """
+        self._nonce, = struct.unpack_from('>I', self._simple(conn, _HEARTBEAT, "heartbeat"), 4)
+
     def logout(self, conn: socket.socket) -> None:
-        conn.sendall(self._command(_LOGOUT))
+        self._simple(conn, _LOGOUT, "logout")
+
+    def _simple(self, conn: socket.socket, command: int, what: str) -> bytes:
+        conn.sendall(self._command(command))
         reply = _read_reply(conn)
         if reply[8:12] != b'\x00\x00\x00\x01':
-            raise HikvisionProtocolError(f"logout rejected with status {int.from_bytes(reply[8:12], 'big')}")
+            raise HikvisionProtocolError(f"{what} rejected with status {int.from_bytes(reply[8:12], 'big')}")
+        return reply
+
+
+def _search_results(conn: socket.socket, what: str) -> Iterator[bytes]:
+    """Check a search's status reply, then yield each result frame's body until the end frame."""
+    reply = _read_reply(conn)
+    if reply[8:12] != b'\x00\x00\x00\x01':
+        raise HikvisionProtocolError(f"{what} rejected with status {int.from_bytes(reply[8:12], 'big')}")
+    while True:
+        size, kind = struct.unpack('>II', read_exact(conn, 8))
+        if size < 8:
+            raise HikvisionProtocolError(f"invalid Hikvision {what} frame size {size}")
+        body = read_exact(conn, size - 8)
+        if kind == _FIND_END:
+            return
+        if kind == _FIND_RECORDS:
+            yield body
+
+
+def _log_entry(body: bytes) -> LogEntry:
+    (count, t, major, minor, panel_user, net_user, ip, _, param, channel, disk, alarm_in, alarm_out,
+     info_len) = _LOG_HEADER.unpack_from(body)
+    if count != 1 or len(body) != _LOG_HEADER.size + info_len:
+        raise HikvisionProtocolError(f"unexpected log frame: count {count}, {len(body)} bytes, info length {info_len}")
+    return LogEntry(_EPOCH + timedelta(seconds=t), major, minor, _text(panel_user), _text(net_user),
+                    '.'.join(map(str, ip)), param, channel, disk, alarm_in, alarm_out,
+                    body[_LOG_HEADER.size:].decode('latin-1'))
+
+
+def _text(field: bytes) -> str:
+    return field.split(b'\0', 1)[0].decode('latin-1')
 
 
 def _time_fields(t: datetime) -> bytes:
@@ -216,6 +289,12 @@ def _find_request(channel: int, start: datetime, end: datetime) -> bytes:
     # As HCNetSDK 6.1.11.40 sends NET_DVR_FindFile_V40 for all file types, locked or not, any stream type.
     return (struct.pack('>3I', channel, 0xFF, 0xFF) + bytes(24) + _time_fields(start) + _time_fields(end)
             + bytes(32) + b'\xff\x00\x00\x00' + bytes(28))
+
+
+def _log_request(start: datetime, end: datetime, major: int | None = None) -> bytes:
+    # As HCNetSDK 6.1.11.40 sends NET_DVR_FindDVRLog_V30 by time (mode 2) or by major type and time (mode 3), all
+    # minor types. Modes 0 and 1 send the same request with 1970-01-01 → 2150-01-01.
+    return struct.pack('>2I', _LOG_ANY if major is None else major, _LOG_ANY) + _time_fields(start) + _time_fields(end)
 
 
 def connect(host: str, port: int) -> socket.socket:

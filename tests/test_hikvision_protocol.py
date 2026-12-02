@@ -1,6 +1,7 @@
 import io
 from datetime import datetime
 import struct
+import time
 
 import pytest
 
@@ -10,7 +11,8 @@ from relay.backends import hikvision_client
 from relay.backends.hikvision_client import HikvisionPrivateClient
 from relay.backends.hikvision_media import ProgramStream, RTPPacket, RTPReader, read_rtp
 from relay.backends.hikvision_protocol import (
-    DeviceSession, HikvisionProtocolError, Recording, _command_checksum, _download_request, _find_request, _login_proof,
+    DeviceSession, HikvisionProtocolError, LogEntry, Recording, _command_checksum, _download_request, _find_request,
+    _log_request, _login_proof,
 )
 from relay.config import Config
 
@@ -235,3 +237,82 @@ def test_find_parses_records_in_recorder_local_time():
         Recording('ch0001_00000003461000000', datetime(2026, 11, 14, 11, 6, 14), datetime(2026, 11, 14, 11, 24, 25), 1065079704),
         Recording('ch0001_00000003279000000', datetime(2026, 11, 14, 11, 24, 25), datetime(2026, 11, 14, 11, 42, 37), 1063708848),
     ]
+
+
+def test_log_request_matches_sdk_capture():
+    # Body of HCNetSDK's FindDVRLog_V30 request for exception entries (major type 2), 2025-01-01 → 2026-12-02 23:59:59.
+    assert _log_request(datetime(2025, 1, 1), datetime(2026, 12, 2, 23, 59, 59), 2).hex(' ', 4) == (
+        '00000002 0000ffff '
+        '000007e9 00000001 00000001 00000000 00000000 00000000 '
+        '000007ea 0000000c 00000002 00000017 0000003b 0000003b'
+    )
+    assert _log_request(datetime(2025, 1, 1), datetime(2026, 12, 2, 23, 59, 59)).hex(' ', 4)[:17] == '0000ffff 0000ffff'
+
+
+def test_logs_parses_entries_in_recorder_local_time():
+    class Conn(io.BytesIO):
+        def sendall(self, data):
+            pass
+
+        def recv_into(self, dest):
+            return self.readinto(dest[:7])
+
+    def entry(t: int, major: int, minor: int, *, user: bytes = b'', ip: int = 0, param: int = 0, channel: int = 0,
+              disk: int = 0, info: bytes = b'') -> bytes:
+        body = (struct.pack('>4I', 1, t, major, minor) + bytes(16) + user.ljust(16, b'\0') + struct.pack('>I', ip)
+                + bytes(20) + struct.pack('>6I', param, channel, disk, 0, 0, len(info)) + info)
+        return struct.pack('>II', 8 + len(body), 0x1B) + body
+
+    reply = struct.pack('>IIII', 16, 1, 1, 0)
+    conn = Conn(reply
+                + entry(0x6AC6820A, 1, 0x03, channel=47)
+                + entry(0x6AC6827A, 3, 0x70, user=b'admin', ip=0xCB007107, param=1)
+                + entry(0x6ACB94C4, 3, 0x80, user=b'viewer', ip=0xC6336402, info=b'Playback mode: By Time')
+                + entry(0x6AA8C344, 2, 0x24, disk=2, info=b'HDD: 2\nError Type: Not Exist')
+                + struct.pack('>II', 8, 0x1A))
+    session = DeviceSession((33,), 1, 2, b'0' * 16, b'\x02' * 6, b'\x01' * 4, 0, 0.0)
+    assert list(session.logs(conn, datetime(2026, 9, 1), datetime(2026, 12, 2))) == [
+        LogEntry(datetime(2026, 10, 7, 17, 31, 54), 1, 0x03, '', '', '0.0.0.0', 0, 47, 0, 0, 0, ''),
+        LogEntry(datetime(2026, 10, 7, 17, 33, 46), 3, 0x70, '', 'admin', '203.0.113.7', 1, 0, 0, 0, 0, ''),
+        LogEntry(datetime(2026, 10, 11, 13, 53, 8), 3, 0x80, '', 'viewer', '198.51.100.2', 0, 0, 0, 0, 0,
+                 'Playback mode: By Time'),
+        LogEntry(datetime(2026, 9, 15, 4, 2, 12), 2, 0x24, '', '', '0.0.0.0', 0, 0, 2, 0, 0,
+                 'HDD: 2\nError Type: Not Exist'),
+    ]
+
+
+def test_logout_and_heartbeat_send_the_sdk_commands():
+    # HCNetSDK sends 0x00010100 once when logging out, and 0x00010200 every 120 s on its own connection to keep a
+    # session alive; the recorder logs REMOTE_LOGOUT only for the former.
+    class Conn(io.BytesIO):
+        sent: list[int]
+
+        def sendall(self, data):
+            self.sent.append(struct.unpack_from('>I', data, 12)[0])
+
+        def recv_into(self, dest):
+            return self.readinto(dest[:16])
+
+    session = DeviceSession((33,), 1, 2, b'0' * 16, b'\x02' * 6, b'\x01' * 4, 0, 0.0)
+    conn = Conn(struct.pack('>IIII', 16, 0x70AA7FE6, 1, 0) * 2)
+    conn.sent = []
+    session.heartbeat(conn)
+    session.logout(conn)
+    assert [hex(c) for c in conn.sent] == ['0x10200', '0x10100']
+
+
+def test_heartbeat_reply_carries_the_nonce_for_later_commands():
+    # Verified live: after two heartbeats, a command signed with the login nonce is rejected with status 151, and
+    # one signed with the latest heartbeat reply's value is accepted.
+    class Conn(io.BytesIO):
+        def sendall(self, data):
+            pass
+
+        def recv_into(self, dest):
+            return self.readinto(dest[:16])
+
+    now = time.monotonic()
+    session = DeviceSession((33,), 1, 2, b'0' * 16, b'\x02' * 6, b'\x01' * 4, 0, now)
+    session.heartbeat(Conn(struct.pack('>IIII', 16, 0x70AA7FE6, 1, 0)))
+    rebased = DeviceSession((33,), 1, 0x70AA7FE6, b'0' * 16, b'\x02' * 6, b'\x01' * 4, 0, now)
+    assert session._command(0x00111000) == rebased._command(0x00111000)

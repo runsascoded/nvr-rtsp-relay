@@ -1,6 +1,6 @@
-# Hikvision private protocol: legacy login, playback, search, drop recovery
+# Hikvision private protocol: legacy login, playback, search, logs, heartbeat, drop recovery
 
-Learned against two 2018 Hikvision-OEM NVRs (16- and 8-channel) by watching HCNetSDK 6.1.11.40 through a recording TCP forwarder, plus a fake recorder that answers only the login handshake. Every format below was checked against the SDK: proofs recomputed offline, download bytes identical to the SDK's saved file, and search results identical record for record.
+Learned against two 2018 Hikvision-OEM NVRs (16- and 8-channel) by watching HCNetSDK 6.1.11.40 through a recording TCP forwarder, plus a fake recorder that answers only the login handshake. Every format below was checked against the SDK: proofs recomputed offline, download bytes identical to the SDK's saved file, and search and log results identical record for record.
 
 ## Unsalted login (older firmware)
 
@@ -46,9 +46,26 @@ Downloads are paced by TCP, so a slow link makes them slower but drops nothing, 
   - `0x1a` ends the results.
 - **Record times** are seconds since 1970 *on the recorder's local wall clock*, not UTC.
 
-## Logout
+## Log search
 
-Logout is command `0x00010200` with no body. The reply carries status 1.
+- **Request:** command `0x00111000` with a 56-byte body: the major type (`0xffff` for all), the minor type (`0xffff` for all), then the start and stop times (six `u32` each). HCNetSDK sends the same request for every `FindDVRLog_V30` mode; modes without a time filter use 1970-01-01 → 2150-01-01.
+- **Reply:** a status reply, then one `0x1b` frame per entry and `0x1a` at the end. Each entry is a 96-byte header followed by the info text:
+  - `u32` 1, then `u32` time (seconds since 1970 on the recorder's local wall clock), major type and minor type;
+  - 16-byte panel user and 16-byte network user, NUL-padded;
+  - the client's IPv4 address as 4 bytes, then 20 zero bytes;
+  - `u32` parameter type, channel, disk, alarm input, alarm output and info length.
+- **Cap and order:** the recorder returns at most 2,000 entries per search, in storage order. That is oldest first within a stretch of its log, but an older stretch can come after a newer one: a capped search over 5 weeks returned 1,961 entries from mid-September, then 39 from early October, and nothing in between. So a capped result can't be paged forward by time. Split the window until each part comes back under the cap.
+
+Checked against the SDK on about 79,000 entries from both recorders (alarm, exception and operation types), and live on a window that needed splitting.
+
+## Heartbeat and logout
+
+Both are bodiless commands whose reply carries status 1:
+- **Heartbeat:** `0x00010200`. HCNetSDK sends it every 120 s, each on a new connection, starting two minutes after login.
+  - **New nonce:** the reply's bytes 4–8 are the session's new nonce, the value the command checksum mixes in (the login's second reply supplies the first). In the SDK's captures, checksums of a repeated command rise by one per second, the checksum's clock term, and jump at each heartbeat.
+  - **Acceptance:** the recorder accepts the current nonce and, until the next heartbeat, the previous one. Verified live: after two heartbeats, a search signed with the login nonce was rejected with status 151, and one signed with the second heartbeat's nonce was accepted.
+  - **Expiry:** other commands don't keep a session alive. Without heartbeats, a continuous run of log searches failed with status 30 after about 5 minutes.
+- **Logout:** `0x00010100`, sent once. The recorder logs a `REMOTE_LOGOUT` for it; an expired session gets none.
 
 ## Live preview drops
 
