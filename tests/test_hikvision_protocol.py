@@ -1,4 +1,5 @@
 import io
+from datetime import datetime
 import struct
 
 import pytest
@@ -7,8 +8,10 @@ from relay.backends.base import get_backend
 from relay.backends.hikvision import HikvisionClient
 from relay.backends import hikvision_client
 from relay.backends.hikvision_client import HikvisionPrivateClient
-from relay.backends.hikvision_media import ProgramStream, RTPPacket, read_rtp
-from relay.backends.hikvision_protocol import HikvisionProtocolError, _command_checksum, _login_proof
+from relay.backends.hikvision_media import ProgramStream, RTPPacket, RTPReader, read_rtp
+from relay.backends.hikvision_protocol import (
+    DeviceSession, HikvisionProtocolError, Recording, _command_checksum, _download_request, _find_request, _login_proof,
+)
 from relay.config import Config
 
 
@@ -31,6 +34,16 @@ def test_login_proof():
     )
 
 
+def test_unsalted_login_proof():
+    # HCNetSDK 6.1.11.40's answer to this challenge in the unsalted (144-byte, status 0x00000063) mode.
+    proof = _login_proof(b'viewer', b'example', b'fdd4c429949ede8aeb808bd6540aa348', None)
+    assert proof.hex() == (
+        '365a860ffc2f0287d1eba0cc818e3a1e'
+        '00000000000000000000000000000000'
+        '9563f9332fb88b9599205f322b3c46cd'
+    )
+
+
 def test_preview_checksum():
     nonce = 0x12345678
     client_id = bytes.fromhex('020304050607')
@@ -48,6 +61,42 @@ def test_read_rtp_handles_split_tcp_reads_extension_and_padding():
            + b'\xbf\xde\x00\x01\x12\x34\x00\x00' + payload + b'\x00\x02')
     conn = Socket(b'\x03\x00' + struct.pack('<H', len(rtp) + 4) + rtp)
     assert read_rtp(conn) == RTPPacket(96, 13, 90_000, True, payload)
+
+
+def _frame(payload_type: int, sequence: int, payload: bytes, marker: bool = False) -> bytes:
+    rtp = struct.pack('>BBHII', 0x80, payload_type | (0x80 if marker else 0), sequence, 90_000 + sequence, 123) + payload
+    return b'\x03\x00' + struct.pack('<H', len(rtp) + 4) + rtp
+
+
+class _ChunkedSocket(io.BytesIO):
+    def recv(self, size):
+        return self.read(min(size, 7))
+
+    def recv_into(self, dest):
+        return self.readinto(dest[:7])
+
+
+def test_rtp_reader_resynchronizes_after_recorder_truncates_a_packet():
+    # Under backpressure the recorder stops writing a packet partway, then resumes with a much later one.
+    good = [_frame(96, 1, b'\x67' * 40), _frame(112, 7, b'\x01' * 20), _frame(96, 2, b'\x41' * 40, marker=True)]
+    truncated = _frame(96, 3, b'\x41' * 200)[:70]
+    later = [_frame(96, 2003, b'\x65' * 100), _frame(96, 2004, b'\x41' * 100, marker=True), _frame(96, 2005, b'\x41')]
+    stream = b''.join(good) + truncated + b''.join(later)
+
+    old = _ChunkedSocket(stream)
+    assert [read_rtp(old).sequence for _ in good] == [1, 7, 2]
+    corrupt = read_rtp(old)  # the truncated packet, its declared length filled out with the next packet's bytes
+    assert (corrupt.sequence, corrupt.payload) == (3, b'\x41' * 54 + b''.join(later)[:146])
+    with pytest.raises(HikvisionProtocolError, match='unexpected Hikvision preview frame header'):
+        read_rtp(old)
+
+    reader = RTPReader(_ChunkedSocket(stream))
+    packets = [reader.read() for _ in range(5)]
+    assert [(p.payload_type, p.sequence, p.marker) for p in packets] == [
+        (96, 1, False), (112, 7, False), (96, 2, True), (96, 2003, False), (96, 2004, True),
+    ]
+    assert packets[3].payload == b'\x65' * 100
+    assert (reader.resyncs, reader.skipped) == (1, 70)
 
 
 def test_reassembles_h264_fragmentation_units_into_program_stream():
@@ -91,13 +140,19 @@ def test_preview_reopens_with_new_shared_login_after_recorder_rejects_old_one(mo
     def receive(preview):
         frame = iter([RTPPacket(96, 1, 90_000, True, b'\x67\x64')])
 
-        def read_rtp(_):
-            try:
-                return next(frame)
-            except StopIteration:
-                raise EOFError('preview disconnected') from None
+        class Reader:
+            resyncs = skipped = 0
 
-        monkeypatch.setattr(hikvision_client, 'read_rtp', read_rtp)
+            def __init__(self, _conn):
+                pass
+
+            def read(self):
+                try:
+                    return next(frame)
+                except StopIteration:
+                    raise EOFError('preview disconnected') from None
+
+        monkeypatch.setattr(hikvision_client, 'RTPReader', Reader)
         with pytest.raises(EOFError):
             preview._receive(object())
 
@@ -112,3 +167,71 @@ def test_preview_reopens_with_new_shared_login_after_recorder_rejects_old_one(mo
     assert len(media) == 4
     assert media[-1].startswith(b'\x00\x00\x01\xba')
     assert len(other_media) == 2
+
+
+def test_download_request_matches_sdk_capture():
+    # Body of HCNetSDK's GetFileByTime_V40 request for channel 33, 2026-12-01 20:00:00 → 20:01:00, main stream.
+    assert _download_request(33, datetime(2026, 12, 1, 20), datetime(2026, 12, 1, 20, 1)).hex(' ', 4) == (
+        '00000021 000007ea 0000000c 00000001 00000014 00000000 00000000 '
+        '000007ea 0000000c 00000001 00000014 00000001 00000000 00010000 00000000 00000000'
+    )
+
+
+def test_download_yields_header_then_data_until_end_frame(monkeypatch):
+    sent = []
+
+    class Conn(io.BytesIO):
+        def sendall(self, data):
+            sent.append(struct.unpack_from('>I', data, 12)[0])
+
+        def recv_into(self, dest):
+            return self.readinto(dest[:5])
+
+    def frame(kind: int, body: bytes) -> bytes:
+        return struct.pack('>II', 8 + len(body), kind) + body
+
+    imkh = b'IMKH' + bytes(36)
+    reply = struct.pack('>III', 44, 0x29000000, 1) + bytes(32)
+    stream = (reply + frame(0x5D, struct.pack('>II', 100, 0x80000000))
+              + frame(0x13, struct.pack('>IIII', 100, 0, 0, len(imkh)) + imkh)
+              + frame(0x14, b'\x00\x00\x01\xba' + b'a' * 10) + frame(0x14, b'b' * 7) + frame(0x15, b'') + b'unread')
+    session = DeviceSession((33,), 1, 2, b'0' * 16, b'\x02' * 6, b'\x01' * 4, 0, 0.0)
+    chunks = list(session.download(Conn(stream), 33, datetime(2026, 12, 1, 20), datetime(2026, 12, 1, 20, 1)))
+    assert chunks == [imkh, b'\x00\x00\x01\xba' + b'a' * 10, b'b' * 7]
+    assert sent == [0x00030102, 0x00030103]
+
+
+def test_find_request_matches_sdk_capture():
+    # Body of HCNetSDK's FindFile_V40 request for channel 33, 2026-11-10 00:00:00 → 2026-12-02 23:59:59.
+    assert _find_request(33, datetime(2026, 11, 10), datetime(2026, 12, 2, 23, 59, 59)).hex(' ', 4) == (
+        '00000021 000000ff 000000ff 00000000 00000000 00000000 00000000 00000000 00000000 '
+        '000007ea 0000000b 0000000a 00000000 00000000 00000000 '
+        '000007ea 0000000c 00000002 00000017 0000003b 0000003b '
+        '00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 '
+        'ff000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000'
+    )
+
+
+def test_find_parses_records_in_recorder_local_time():
+    class Conn(io.BytesIO):
+        def sendall(self, data):
+            pass
+
+        def recv_into(self, dest):
+            return self.readinto(dest[:5])
+
+    def record(name: bytes, start: int, end: int, size: int) -> bytes:
+        return name.ljust(32, b'\0') + struct.pack('>III', start, end, size) + bytes(36)
+
+    searching = struct.pack('>II', 8, 0x19)
+    records = [record(b'ch0001_00000003461000000', 0x6AF840A6, 0x6AF844E9, 1065079704),
+               record(b'ch0001_00000003279000000', 0x6AF844E9, 0x6AF8492D, 1063708848)]
+    batch = struct.pack('>III', 12 + 80 * len(records), 0x1B, len(records)) + b''.join(records)
+    reply = struct.pack('>IIII', 16, 1, 1, 0)
+    conn = Conn(reply + searching + batch + struct.pack('>II', 8, 0x1A))
+    session = DeviceSession((33,), 1, 2, b'0' * 16, b'\x02' * 6, b'\x01' * 4, 0, 0.0)
+    # Same segments as HCNetSDK reported them for this recorder (America/New_York, UTC-5).
+    assert list(session.find(conn, 33, datetime(2026, 11, 10), datetime(2026, 12, 2))) == [
+        Recording('ch0001_00000003461000000', datetime(2026, 11, 14, 11, 6, 14), datetime(2026, 11, 14, 11, 24, 25), 1065079704),
+        Recording('ch0001_00000003279000000', datetime(2026, 11, 14, 11, 24, 25), datetime(2026, 11, 14, 11, 42, 37), 1063708848),
+    ]

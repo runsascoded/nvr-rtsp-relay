@@ -6,7 +6,9 @@ import secrets
 import socket
 import struct
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
 from tlslite.utils.keyfactory import generateRSAKey
 from tlslite.utils.rijndael import Rijndael
@@ -17,6 +19,29 @@ _LOGIN = 0x00010000
 _LOGIN_VERSION = 0x05013D4B
 _PREVIEW = 0x00030000
 _STOP_PREVIEW = 0x00030006
+_LOGOUT = 0x00010200
+_DOWNLOAD_BY_TIME = 0x00030102
+_DOWNLOAD_START = 0x00030103
+_DOWNLOAD_KEEPALIVE = 0x00030109
+_KEEPALIVE_SECONDS = 5
+_FRAME_FILE_HEADER = 0x13
+_FRAME_DATA = 0x14
+_FRAME_END = 0x15
+_FIND_FILES = 0x00111040
+_FIND_SEARCHING = 0x19
+_FIND_END = 0x1A
+_FIND_RECORDS = 0x1B
+_FIND_RECORD_SIZE = 80
+_EPOCH = datetime(1970, 1, 1)
+
+
+@dataclass(frozen=True)
+class Recording:
+    """One recorded segment. Times are the recorder's local wall clock."""
+    name: str
+    start: datetime
+    end: datetime
+    size: int
 
 
 class HikvisionProtocolError(RuntimeError):
@@ -63,10 +88,12 @@ def _login_request(ip: bytes, client_id: bytes, body: bytes) -> bytes:
             + ip + client_id + b'\xef\x00' + body)
 
 
-def _login_proof(username: bytes, password: bytes, challenge: bytes, salt: bytes) -> bytes:
-    password_digest = hashlib.sha256(username + salt + password).hexdigest().encode('ascii')
+def _login_proof(username: bytes, password: bytes, challenge: bytes, salt: bytes | None) -> bytes:
+    """Salted challenges (208-byte reply) prove SHA-256(username + salt + password); unsalted ones (144-byte
+    reply, older firmware) prove the password itself."""
+    secret = password if salt is None else hashlib.sha256(username + salt + password).hexdigest().encode('ascii')
     return (hmac.digest(challenge, username, 'md5') + bytes(16)
-            + hmac.digest(challenge, password_digest, 'md5'))
+            + hmac.digest(challenge, secret, 'md5'))
 
 
 def _command_checksum(user_id: int, nonce: int, command: int, client_id: bytes,
@@ -113,6 +140,83 @@ class DeviceSession:
     def stop_preview(self, conn: socket.socket) -> None:
         conn.sendall(self._command(_STOP_PREVIEW))
 
+    def download(self, conn: socket.socket, channel: int, start: datetime, end: datetime) -> Iterator[bytes]:
+        """Yield the main-stream recording for [start, end) (recorder local time): the `IMKH` header, then MPEG-PS.
+
+        Unlike live preview, the recorder paces a download to the connection, so nothing is dropped; a slow link
+        only makes it take longer. Frames are `size, type` (big-endian) + payload: 0x13 carries the file header,
+        0x14 data, 0x15 ends the file. The client sends a keepalive every 5 s.
+        """
+        conn.sendall(self._command(_DOWNLOAD_BY_TIME, _download_request(channel, start, end)))
+        reply = _read_reply(conn)
+        if reply[8:12] != b'\x00\x00\x00\x01':
+            raise HikvisionProtocolError(f"download rejected with status {int.from_bytes(reply[8:12], 'big')}")
+        conn.sendall(self._command(_DOWNLOAD_START, bytes(4)))
+        keepalive = time.monotonic() + _KEEPALIVE_SECONDS
+        while True:
+            size, kind = struct.unpack('>II', read_exact(conn, 8))
+            if size < 8:
+                raise HikvisionProtocolError(f"invalid Hikvision download frame size {size}")
+            body = read_exact(conn, size - 8)
+            if kind == _FRAME_FILE_HEADER:
+                header_size, = struct.unpack_from('>I', body, 12)
+                yield body[16:16 + header_size]
+            elif kind == _FRAME_DATA:
+                yield body
+            elif kind == _FRAME_END:
+                return
+            if time.monotonic() >= keepalive:
+                conn.sendall(self._command(_DOWNLOAD_KEEPALIVE, bytes(4)))
+                keepalive += _KEEPALIVE_SECONDS
+
+    def find(self, conn: socket.socket, channel: int, start: datetime, end: datetime) -> Iterator[Recording]:
+        """Yield the main-stream segments overlapping [start, end] (recorder local time), oldest first.
+
+        Reply frames are `size, type` (big-endian): 0x19 while searching, 0x1B with a count and 80-byte records
+        (32-byte name, start, end, size), 0x1A at the end. Record times are seconds since 1970 on the recorder's
+        local clock, not UTC.
+        """
+        conn.sendall(self._command(_FIND_FILES, _find_request(channel, start, end)))
+        reply = _read_reply(conn)
+        if reply[8:12] != b'\x00\x00\x00\x01':
+            raise HikvisionProtocolError(f"recording search rejected with status {int.from_bytes(reply[8:12], 'big')}")
+        while True:
+            size, kind = struct.unpack('>II', read_exact(conn, 8))
+            if size < 8:
+                raise HikvisionProtocolError(f"invalid Hikvision search frame size {size}")
+            body = read_exact(conn, size - 8)
+            if kind == _FIND_END:
+                return
+            if kind != _FIND_RECORDS:
+                continue
+            count, = struct.unpack_from('>I', body)
+            for i in range(count):
+                record = body[4 + i * _FIND_RECORD_SIZE:4 + (i + 1) * _FIND_RECORD_SIZE]
+                first, last, length = struct.unpack_from('>III', record, 32)
+                yield Recording(record[:32].rstrip(b'\0').decode('ascii'), _EPOCH + timedelta(seconds=first),
+                                _EPOCH + timedelta(seconds=last), length)
+
+    def logout(self, conn: socket.socket) -> None:
+        conn.sendall(self._command(_LOGOUT))
+        reply = _read_reply(conn)
+        if reply[8:12] != b'\x00\x00\x00\x01':
+            raise HikvisionProtocolError(f"logout rejected with status {int.from_bytes(reply[8:12], 'big')}")
+
+
+def _time_fields(t: datetime) -> bytes:
+    return struct.pack('>6I', t.year, t.month, t.day, t.hour, t.minute, t.second)
+
+
+def _download_request(channel: int, start: datetime, end: datetime) -> bytes:
+    # The trailing flags are as HCNetSDK 6.1.11.40 sends them for a main-stream NET_DVR_GetFileByTime_V40.
+    return struct.pack('>I', channel) + _time_fields(start) + _time_fields(end) + b'\x00\x01\x00\x00' + bytes(8)
+
+
+def _find_request(channel: int, start: datetime, end: datetime) -> bytes:
+    # As HCNetSDK 6.1.11.40 sends NET_DVR_FindFile_V40 for all file types, locked or not, any stream type.
+    return (struct.pack('>3I', channel, 0xFF, 0xFF) + bytes(24) + _time_fields(start) + _time_fields(end)
+            + bytes(32) + b'\xff\x00\x00\x00' + bytes(28))
+
 
 def connect(host: str, port: int) -> socket.socket:
     return socket.create_connection((host, port), timeout=_TIMEOUT)
@@ -131,16 +235,20 @@ def login(host: str, port: int, username: str, password: str) -> DeviceSession:
             raise HikvisionProtocolError("legacy Hikvision private login requires an IPv4 connection") from error
         conn.sendall(_login_request(ip, client_id, username_bytes.ljust(48, b'\0') + _public_key_der(key)))
         reply = _read_reply(conn)
-        if len(reply) != 208 or reply[8:12] != b'\x01\x00\x00\x63':
+        if (len(reply), reply[8:12]) == (208, b'\x01\x00\x00\x63'):
+            salt = reply[144:208]
+        elif (len(reply), reply[8:12]) == (144, b'\x00\x00\x00\x63'):
+            salt = None
+        else:
             status = int.from_bytes(reply[8:12], 'big')
-            raise HikvisionProtocolError(f"unsupported Hikvision login challenge (status {status})")
+            raise HikvisionProtocolError(f"unsupported Hikvision login challenge (status {status}, {len(reply)} bytes)")
         clock, = struct.unpack_from('>I', reply, 4)
         clock_time = time.monotonic()
         challenge = key.decrypt(reply[16:144])
         if challenge is None or len(challenge.rstrip(b'\0')) != 32:
             raise HikvisionProtocolError("invalid Hikvision RSA login challenge")
         challenge = bytes(challenge).rstrip(b'\0')
-        proof = _login_proof(username_bytes, password.encode('utf-8'), challenge, reply[144:208])
+        proof = _login_proof(username_bytes, password.encode('utf-8'), challenge, salt)
         conn.sendall(_login_request(ip, client_id, proof))
         reply = _read_reply(conn)
         if len(reply) < 87 or reply[8:12] != b'\x00\x00\x00\x01':

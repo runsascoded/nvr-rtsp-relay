@@ -7,7 +7,7 @@ import threading
 import time
 from typing import Callable
 
-from relay.backends.hikvision_media import ProgramStream, read_rtp
+from relay.backends.hikvision_media import ProgramStream, RTPReader
 from relay.backends.hikvision_protocol import DeviceSession, HikvisionProtocolError, connect, login
 
 log = logging.getLogger(__name__)
@@ -106,8 +106,14 @@ class _Preview:
         mux = ProgramStream(start_pts=90_000 + int((time.monotonic() - self._started_at) * 90_000))
         self._on_raw(header)
         media_deadline = time.monotonic() + _MEDIA_TIMEOUT
+        reader = RTPReader(conn)
+        resyncs = 0
         while not self._stop.is_set():
-            packet = mux.feed(read_rtp(conn))
+            packet = mux.feed(reader.read())
+            if reader.resyncs != resyncs:
+                resyncs = reader.resyncs
+                log.warning('Hikvision ch%s type %s: recorder dropped data; resynchronized (%d times, %d bytes skipped)',
+                            self._channel, self._stream, reader.resyncs, reader.skipped)
             if self._stop.is_set():
                 return
             now = time.monotonic()

@@ -26,7 +26,71 @@ def read_rtp(conn) -> RTPPacket:
     size = int.from_bytes(prefix[2:], 'little')
     if prefix[:2] != b'\x03\x00' or size < 16:
         raise HikvisionProtocolError('unexpected Hikvision preview frame header')
-    data = read_exact(conn, size - len(prefix))
+    return _parse_rtp(read_exact(conn, size - len(prefix)))
+
+
+class RTPReader:
+    """Read the preview's `03 00 <length LE16>` + RTP framing, resynchronizing after the recorder drops data.
+
+    When the link can't keep up, the recorder abandons a packet partway through and resumes with a later one, so
+    that packet's declared length runs into the next. Each packet is returned only once the bytes after it are a
+    valid frame header; otherwise it is discarded and reading resumes at the next position where two valid frames
+    chain. `resyncs` and `skipped` count those events and the bytes discarded.
+    """
+
+    _MAX_SCAN = 4 * 1024 * 1024
+
+    def __init__(self, conn):
+        self._conn = conn
+        self._buf = bytearray()
+        self.resyncs = 0
+        self.skipped = 0
+
+    def _fill(self, size: int) -> None:
+        while len(self._buf) < size:
+            chunk = self._conn.recv(65536)
+            if not chunk:
+                raise EOFError('Hikvision connection closed')
+            self._buf += chunk
+
+    def _frame_size(self, at: int) -> int | None:
+        """The declared size of a plausible frame (RTP v2, dynamic payload type) starting at `at`, else None."""
+        self._fill(at + 6)
+        buf = self._buf
+        size = int.from_bytes(buf[at + 2:at + 4], 'little')
+        if buf[at:at + 2] != b'\x03\x00' or size < 16 or buf[at + 4] >> 6 != 2 or not 96 <= buf[at + 5] & 0x7F <= 127:
+            return None
+        return size
+
+    def _resync(self) -> None:
+        self.resyncs += 1
+        at = 1
+        while at <= self._MAX_SCAN:
+            at = self._buf.find(b'\x03\x00', at)
+            if at < 0:
+                at = max(len(self._buf) - 1, 1)
+                self._fill(len(self._buf) + 1)
+                continue
+            size = self._frame_size(at)
+            if size is not None and self._frame_size(at + size) is not None:
+                self.skipped += at
+                del self._buf[:at]
+                return
+            at += 1
+        raise HikvisionProtocolError(f'no Hikvision preview frame header within {self._MAX_SCAN} bytes')
+
+    def read(self) -> RTPPacket:
+        while True:
+            size = self._frame_size(0)
+            if size is None or self._frame_size(size) is None:
+                self._resync()
+                continue
+            data = bytes(self._buf[4:size])
+            del self._buf[:size]
+            return _parse_rtp(data)
+
+
+def _parse_rtp(data: bytes) -> RTPPacket:
     flags, marker_type, sequence, timestamp = struct.unpack_from('>BBHI', data)
     start = 12 + 4 * (flags & 0x0F)  # CSRC list
     if flags & 0x10:
