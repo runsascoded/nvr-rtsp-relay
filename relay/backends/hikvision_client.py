@@ -15,6 +15,7 @@ log = logging.getLogger(__name__)
 _RETRY_DELAY = 2
 _LOGIN_RETRY_DELAY = 10
 _MEDIA_TIMEOUT = 30
+_KEEPALIVE_INTERVAL = 5  # seconds; see `DeviceSession.preview_keepalive`
 
 
 class _RecorderSession:
@@ -106,9 +107,13 @@ class _Preview:
         mux = ProgramStream(start_pts=90_000 + int((time.monotonic() - self._started_at) * 90_000))
         self._on_raw(header)
         media_deadline = time.monotonic() + _MEDIA_TIMEOUT
+        keepalive_at = time.monotonic() + _KEEPALIVE_INTERVAL
         reader = RTPReader(conn)
         resyncs = 0
         while not self._stop.is_set():
+            if time.monotonic() >= keepalive_at:
+                session.preview_keepalive(conn)
+                keepalive_at += _KEEPALIVE_INTERVAL
             packet = mux.feed(reader.read())
             if reader.resyncs != resyncs:
                 resyncs = reader.resyncs
@@ -133,12 +138,6 @@ class _Preview:
         with self._lock:
             conn = self._connection
             if conn is not None:
-                if self._preview_session is not None:
-                    try:
-                        conn.settimeout(0.25)
-                        self._preview_session.stop_preview(conn)
-                    except OSError:
-                        pass
                 try:
                     conn.shutdown(socket.SHUT_RDWR)
                 except OSError:

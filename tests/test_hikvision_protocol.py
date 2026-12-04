@@ -316,3 +316,47 @@ def test_heartbeat_reply_carries_the_nonce_for_later_commands():
     session.heartbeat(Conn(struct.pack('>IIII', 16, 0x70AA7FE6, 1, 0)))
     rebased = DeviceSession((33,), 1, 0x70AA7FE6, b'0' * 16, b'\x02' * 6, b'\x01' * 4, 0, now)
     assert session._command(0x00111000) == rebased._command(0x00111000)
+
+
+def test_preview_sends_the_sdk_keepalive_every_5_seconds(monkeypatch):
+    # Seen through a tap: HCNetSDK sends 0x00030006 (no body) every 5 s on a live-preview connection, and never a stop
+    # command (it just closes the connection). Without it, the recorder closes the preview after ~30 s.
+    now = [0.0]  # each frame read takes 1 s
+    monkeypatch.setattr(hikvision_client.time, 'monotonic', lambda: now[0])
+
+    class Session(DeviceSession):
+        def start_preview(self, conn, channel, stream):
+            return b'IMKH'
+
+    class Conn:
+        def __init__(self):
+            self.sent = []
+
+        def sendall(self, data):
+            self.sent.append(data)
+
+    session = Session((7,), 1, 2, b'0' * 16, b'\x02' * 6, b'\x01' * 4, 0, 0.0)
+    monkeypatch.setattr(hikvision_client, 'login', lambda *_: session)
+    recorder = hikvision_client._RecorderSession('recorder', 8000, 'user', 'password')
+    preview = hikvision_client._Preview(recorder, 7, 1, lambda _: None)
+    frames = iter([RTPPacket(96, n, 90_000 + n, True, b'\x67\x64') for n in range(12)])
+
+    class Reader:
+        resyncs = skipped = 0
+
+        def __init__(self, _conn):
+            pass
+
+        def read(self):
+            now[0] += 1
+            try:
+                return next(frames)
+            except StopIteration:
+                raise EOFError('preview disconnected') from None
+
+    monkeypatch.setattr(hikvision_client, 'RTPReader', Reader)
+    conn = Conn()
+    with pytest.raises(EOFError):
+        preview._receive(conn)
+    # 12 frames, 1 s apart: keepalives at 5 s and 10 s.
+    assert [(len(d), hex(struct.unpack_from('>I', d, 12)[0])) for d in conn.sent] == [(32, '0x30006')] * 2

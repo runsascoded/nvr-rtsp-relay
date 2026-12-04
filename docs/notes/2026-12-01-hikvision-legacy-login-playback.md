@@ -70,3 +70,11 @@ Both are bodiless commands whose reply carries status 1:
 ## Live preview drops
 
 When the link can't keep up, the recorder abandons a packet partway through and resumes with a much later one, about 1,600–2,100 RTP packets on. The abandoned packet's declared length then runs into the next packet, so a strict reader fails on the following header. `RTPReader` returns a packet only once the next frame header lines up. Otherwise it discards the packet and resumes at the first offset where two valid frames chain. On real captures it recovered at exactly the drops found by offline analysis.
+
+## Live preview keepalive (2026-12-03)
+
+A preview connection from this client dropped about 31 s after it started, every time, on both recorders: an `EOFError` and a reconnect, with ~5 s lost each time. Through the tap, a 70-second HCNetSDK preview (`NET_DVR_RealPlay_V40`, sub stream, private TCP) showed:
+- **Keepalive:** after the 44-byte `0x00030000` start, the SDK sent `0x00030006` with no body (32 bytes) every 5.0 s on the same connection, and nothing else. The recorder doesn't answer it.
+- **Stop:** when the preview stopped, the SDK sent no command; it just closed the connection.
+
+This module had named `0x00030006` "stop preview". It's now `DeviceSession.preview_keepalive`, and `_Preview` sends it every 5 s. With it, previews stayed up continuously, and 10-minute segments decoded with no errors.

@@ -18,7 +18,9 @@ _UINT32_MASK = (1 << 32) - 1
 _LOGIN = 0x00010000
 _LOGIN_VERSION = 0x05013D4B
 _PREVIEW = 0x00030000
-_STOP_PREVIEW = 0x00030006
+# HCNetSDK sends this, with no body, every 5 s on each live-preview connection; the recorder closes a preview it hasn't
+# heard from for ~30 s. The SDK has no stop command: it closes the connection.
+_PREVIEW_KEEPALIVE = 0x00030006
 _LOGOUT = 0x00010100
 _HEARTBEAT = 0x00010200
 HEARTBEAT_SECONDS = 120
@@ -163,8 +165,8 @@ class DeviceSession:
             raise HikvisionProtocolError("truncated Hikvision preview header")
         return reply[20:20 + header_size]
 
-    def stop_preview(self, conn: socket.socket) -> None:
-        conn.sendall(self._command(_STOP_PREVIEW))
+    def preview_keepalive(self, conn: socket.socket) -> None:
+        conn.sendall(self._command(_PREVIEW_KEEPALIVE))
 
     def download(self, conn: socket.socket, channel: int, start: datetime, end: datetime) -> Iterator[bytes]:
         """Yield the main-stream recording for [start, end) (recorder local time): the `IMKH` header, then MPEG-PS.
