@@ -111,6 +111,27 @@ def test_reassembles_h264_fragmentation_units_into_program_stream():
     assert packet.endswith(b'\x00\x00\x00\x01\x67\x64\x00\x00\x00\x01\x65\x12\x34\x56\x78')
 
 
+def test_keyframe_carries_the_recorders_clock():
+    clock = bytes.fromhex('400e484b01001ac0c23eae1800ffffff')
+    metadata = bytes.fromhex('0001000c') + clock + bytes.fromhex('450a1b91000e75ecffffffff4112')
+    maps = []
+    mux = ProgramStream()
+    for packet in (
+        RTPPacket(112, 1, 1_000, True, metadata),
+        RTPPacket(96, 2, 1_000, True, b'\x67\x64'),
+        RTPPacket(96, 3, 4_000, True, b'\x41\x9a'),
+        RTPPacket(112, 4, 7_000, True, metadata),  # its keyframe was lost
+        RTPPacket(96, 5, 10_000, True, b'\x41\x9a'),
+    ):
+        out = mux.feed(packet)
+        if out is not None:
+            start = out.index(b'\x00\x00\x01\xbc')
+            maps.append(out[start:out.index(b'\x00\x00\x01\xe0')])
+    plain = bytes.fromhex('000001bc000ee0ff000000041be00000')
+    assert maps[0][:-4] == bytes.fromhex('000001bc001ee0ff0010') + clock + bytes.fromhex('00041be00000')
+    assert [m[:-4] for m in maps[1:]] == [plain, plain]
+
+
 def test_drops_incomplete_video_frame_and_detects_hevc():
     mux = ProgramStream()
     assert mux.feed(RTPPacket(98, 1, 1_000, False, b'\x40\x01\x01')) is None

@@ -210,11 +210,12 @@ def _pack_header(pts: int) -> bytes:
     ), 10)
 
 
-def _program_map(video_type: int, audio_type: int | None) -> bytes:
+def _program_map(video_type: int, audio_type: int | None, info: bytes = b'') -> bytes:
+    """`info`: program stream descriptors."""
     streams = bytes([video_type, 0xE0, 0, 0])
     if audio_type is not None:
         streams += bytes([audio_type, 0xC0, 0, 0])
-    body = b'\xe0\xff\x00\x00' + struct.pack('>H', len(streams)) + streams
+    body = b'\xe0\xff' + struct.pack('>H', len(info)) + info + struct.pack('>H', len(streams)) + streams
     packet = b'\x00\x00\x01\xbc' + struct.pack('>H', len(body) + 4) + body
     crc = 0xFFFFFFFF
     for byte in packet:
@@ -255,19 +256,33 @@ class _RTPClock:
         return self._start_pts + self._ticks * 90_000 // self._scale
 
 
+def _clock_descriptor(metadata: bytes) -> bytes:
+    """The recorder's clock from a metadata packet (payload type 112, sent before each keyframe with its timestamp):
+    the same `40 0e 'HK' …` descriptor its recordings carry in each keyframe's program map."""
+    at = metadata.find(b'\x40\x0eHK')
+    return metadata[at:at + 16] if at >= 0 and len(metadata) >= at + 16 else b''
+
+
 class ProgramStream:
-    """Depacketize one preview and mux its encoded frames without transcoding."""
+    """Depacketize one preview and mux its encoded frames without transcoding.
+
+    A frame the recorder sent its clock with (each keyframe) carries it in its program map, as in a recording.
+    """
     def __init__(self, start_pts: int = 90_000):
         self._video_type = None
         self._video_payload_type = None
         self._video = None
         self._audio_type = None
         self._map = b''
+        self._device_clock = (0, b'')  # its frame's RTP timestamp, the descriptor
         self._video_clock = _RTPClock(90_000, start_pts)
         self._audio_clock = _RTPClock(8_000, start_pts)
 
     def feed(self, packet: RTPPacket) -> bytes | None:
-        if not packet.payload or packet.payload_type == 112:  # recorder metadata
+        if not packet.payload:
+            return None
+        if packet.payload_type == 112:
+            self._device_clock = packet.timestamp, _clock_descriptor(packet.payload)
             return None
         if packet.payload_type in _AUDIO_TYPES:
             if self._video_type is None:
@@ -292,4 +307,8 @@ class ProgramStream:
         if frame is None:
             return None
         pts = self._video_clock.pts(packet.timestamp)
-        return _pack_header(pts) + self._map + _pes(0xE0, pts, frame)
+        program_map = self._map
+        timestamp, descriptor = self._device_clock
+        if descriptor and timestamp == packet.timestamp:
+            program_map = _program_map(self._video_type, self._audio_type, descriptor)
+        return _pack_header(pts) + program_map + _pes(0xE0, pts, frame)
