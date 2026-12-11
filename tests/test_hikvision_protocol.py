@@ -9,7 +9,7 @@ from relay.backends.base import get_backend
 from relay.backends.hikvision import HikvisionClient
 from relay.backends import hikvision_client
 from relay.backends.hikvision_client import HikvisionPrivateClient
-from relay.backends.hikvision_media import ProgramStream, RTPPacket, RTPReader, read_rtp
+from relay.backends.hikvision_media import ProgramStream, RTPPacket, RTPReader, _parse_rtp, read_rtp
 from relay.backends.hikvision_protocol import (
     DeviceSession, HikvisionProtocolError, LogEntry, Recording, _command_checksum, _download_request, _find_request,
     _log_request, _login_proof,
@@ -62,7 +62,7 @@ def test_read_rtp_handles_split_tcp_reads_extension_and_padding():
     rtp = (struct.pack('>BBHII', 0xB0, 0xE0, 13, 90_000, 123)
            + b'\xbf\xde\x00\x01\x12\x34\x00\x00' + payload + b'\x00\x02')
     conn = Socket(b'\x03\x00' + struct.pack('<H', len(rtp) + 4) + rtp)
-    assert read_rtp(conn) == RTPPacket(96, 13, 90_000, True, payload)
+    assert read_rtp(conn) == RTPPacket(96, 13, 90_000, True, payload, b'\x12\x34\x00\x00')
 
 
 def _frame(payload_type: int, sequence: int, payload: bytes, marker: bool = False) -> bytes:
@@ -113,15 +113,22 @@ def test_reassembles_h264_fragmentation_units_into_program_stream():
 
 def test_keyframe_carries_the_recorders_clock():
     clock = bytes.fromhex('400e484b01001ac0c23eae1800ffffff')
-    metadata = bytes.fromhex('0001000c') + clock + bytes.fromhex('450a1b91000e75ecffffffff4112')
+
+    def metadata(timestamp):  # as a recorder sends it: header extensions, no payload
+        for extension in (
+            '0001000c' + clock.hex() + '450a1b91000e75ecffffffff4112484b000102030405060708090a0b0c0d0e0f',
+            '00020007420e00006000080006001100ff001734430a0000fe000003000003ff',
+        ):
+            yield _parse_rtp(struct.pack('>BBHII', 0x90, 112, 0, timestamp, 0) + bytes.fromhex(extension))
+
     maps = []
     mux = ProgramStream()
     for packet in (
-        RTPPacket(112, 1, 1_000, True, metadata),
-        RTPPacket(96, 2, 1_000, True, b'\x67\x64'),
-        RTPPacket(96, 3, 4_000, True, b'\x41\x9a'),
-        RTPPacket(112, 4, 7_000, True, metadata),  # its keyframe was lost
-        RTPPacket(96, 5, 10_000, True, b'\x41\x9a'),
+        *metadata(1_000),
+        RTPPacket(96, 3, 1_000, True, b'\x67\x64'),
+        RTPPacket(96, 4, 4_000, True, b'\x41\x9a'),
+        *metadata(7_000),  # its keyframe was lost
+        RTPPacket(96, 7, 10_000, True, b'\x41\x9a'),
     ):
         out = mux.feed(packet)
         if out is not None:

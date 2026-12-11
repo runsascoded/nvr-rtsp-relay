@@ -19,6 +19,7 @@ class RTPPacket:
     timestamp: int
     marker: bool
     payload: bytes
+    extension: bytes = b''  # its header extension's data
 
 
 def read_rtp(conn) -> RTPPacket:
@@ -92,16 +93,17 @@ class RTPReader:
 
 def _parse_rtp(data: bytes) -> RTPPacket:
     flags, marker_type, sequence, timestamp = struct.unpack_from('>BBHI', data)
-    start = 12 + 4 * (flags & 0x0F)  # CSRC list
+    start = extension = 12 + 4 * (flags & 0x0F)  # CSRC list
     if flags & 0x10:
         if start + 4 > len(data):
             raise HikvisionProtocolError('truncated RTP extension header')
-        start += 4 + 4 * int.from_bytes(data[start + 2:start + 4], 'big')
+        extension += 4
+        start = extension + 4 * int.from_bytes(data[start + 2:start + 4], 'big')
     padding = data[-1] if flags & 0x20 else 0
     end = len(data) - padding
     if flags >> 6 != 2 or start > end or flags & 0x20 and not padding:
         raise HikvisionProtocolError('invalid Hikvision RTP packet')
-    return RTPPacket(marker_type & 0x7F, sequence, timestamp, bool(marker_type & 0x80), data[start:end])
+    return RTPPacket(marker_type & 0x7F, sequence, timestamp, bool(marker_type & 0x80), data[start:end], data[extension:start])
 
 
 def _detect_video(payload: bytes) -> str | None:
@@ -257,8 +259,9 @@ class _RTPClock:
 
 
 def _clock_descriptor(metadata: bytes) -> bytes:
-    """The recorder's clock from a metadata packet (payload type 112, sent before each keyframe with its timestamp):
-    the same `40 0e 'HK' …` descriptor its recordings carry in each keyframe's program map."""
+    """The recorder's clock from a metadata packet's header extension (payload type 112; a few are sent before each
+    keyframe with its timestamp, one with the clock): the same `40 0e 'HK' …` descriptor its recordings carry in each
+    keyframe's program map."""
     at = metadata.find(b'\x40\x0eHK')
     return metadata[at:at + 16] if at >= 0 and len(metadata) >= at + 16 else b''
 
@@ -279,10 +282,11 @@ class ProgramStream:
         self._audio_clock = _RTPClock(8_000, start_pts)
 
     def feed(self, packet: RTPPacket) -> bytes | None:
-        if not packet.payload:
-            return None
         if packet.payload_type == 112:
-            self._device_clock = packet.timestamp, _clock_descriptor(packet.payload)
+            if descriptor := _clock_descriptor(packet.extension):
+                self._device_clock = packet.timestamp, descriptor
+            return None
+        if not packet.payload:
             return None
         if packet.payload_type in _AUDIO_TYPES:
             if self._video_type is None:
